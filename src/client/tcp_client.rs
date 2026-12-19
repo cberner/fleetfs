@@ -1,74 +1,81 @@
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io;
+use std::net::SocketAddr;
 use std::sync::Mutex;
+use std::time::Duration;
 
-use byteorder::ReadBytesExt;
 use byteorder::{ByteOrder, LittleEndian};
-use core::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
 
-const TIMEOUT: u64 = 10;
+const TIMEOUT: Duration = Duration::from_secs(10);
+// Connections kept open for later requests. More than this many can be open at once, while
+// that many requests are in flight, but the extra ones are closed afterwards
+const POOL_SIZE: usize = 8;
 
 pub struct TcpClient {
     server: SocketAddr,
-    // TODO: should probably have a connection pool here
-    connection: Mutex<Option<TcpStream>>,
+    // Connections that are idle, between requests
+    pool: Mutex<Vec<TcpStream>>,
+}
+
+async fn with_timeout<T>(future: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    timeout(TIMEOUT, future)
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
 }
 
 impl TcpClient {
     pub fn new(server: SocketAddr) -> TcpClient {
         TcpClient {
             server,
-            connection: Mutex::new(None),
+            pool: Mutex::new(Vec::new()),
         }
     }
 
-    pub fn send_and_receive(
-        &self,
-        data: &[u8],
-        response: &mut Vec<u8>,
-    ) -> Result<(), std::io::Error> {
-        let mut locked = self.connection.lock().expect("lock acquisition failed");
-        if locked.is_none() {
-            let stream = TcpStream::connect_timeout(&self.server, Duration::from_secs(TIMEOUT))?;
-            stream
-                .set_read_timeout(Some(Duration::from_secs(TIMEOUT)))
-                .expect("Timeout cannot be zero");
-            stream
-                .set_write_timeout(Some(Duration::from_secs(TIMEOUT)))
-                .expect("Timeout cannot be zero");
-            locked.replace(stream);
+    async fn connect(&self) -> io::Result<TcpStream> {
+        with_timeout(TcpStream::connect(self.server)).await
+    }
+
+    fn take_connection(&self) -> Option<TcpStream> {
+        self.pool.lock().expect("lock acquisition failed").pop()
+    }
+
+    fn return_connection(&self, stream: TcpStream) {
+        let mut pool = self.pool.lock().expect("lock acquisition failed");
+        if pool.len() < POOL_SIZE {
+            pool.push(stream);
         }
+    }
 
-        let mut stream = locked.take().expect("connected stream is None");
-
+    /// Sends `data` as one request, and returns the response to it.
+    ///
+    /// A connection is only returned to the pool once its response has been read in full.
+    /// If this future is dropped part way, the connection it was using is closed instead.
+    pub async fn send_and_receive(&self, data: &[u8]) -> io::Result<Vec<u8>> {
         let mut send_buffer = vec![0; data.len() + 4];
         LittleEndian::write_u32(&mut send_buffer, data.len() as u32);
         // TODO: optimize out this copy
         send_buffer[4..].copy_from_slice(data);
 
-        match stream.write_all(&send_buffer) {
-            Ok(_) => {}
-            Err(_) => {
-                // Retry once
-                stream = TcpStream::connect_timeout(&self.server, Duration::from_secs(TIMEOUT))?;
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(TIMEOUT)))
-                    .expect("Timeout cannot be zero");
-                stream
-                    .set_write_timeout(Some(Duration::from_secs(TIMEOUT)))
-                    .expect("Timeout cannot be zero");
-                stream.write_all(&send_buffer)?;
-            }
+        let mut stream = match self.take_connection() {
+            Some(stream) => stream,
+            None => self.connect().await?,
+        };
+
+        if with_timeout(stream.write_all(&send_buffer)).await.is_err() {
+            // Retry once
+            stream = self.connect().await?;
+            with_timeout(stream.write_all(&send_buffer)).await?;
         }
 
-        let data_size = stream.read_u32::<LittleEndian>()? as usize;
-        response.clear();
-        response.resize(data_size, 0);
-        stream.read_exact(response)?;
+        let data_size = with_timeout(stream.read_u32_le()).await? as usize;
+        let mut response = vec![0; data_size];
+        with_timeout(stream.read_exact(&mut response)).await?;
 
         // If the connection is still working, store it back
-        locked.replace(stream);
+        self.return_connection(stream);
 
-        Ok(())
+        Ok(response)
     }
 }

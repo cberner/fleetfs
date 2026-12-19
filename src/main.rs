@@ -11,6 +11,7 @@ use log::warn;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 
 use crate::base::ErrorCode;
+use fuser::asynchronous::AsyncAdapter;
 use fuser::{Config, MountOption, SessionACL};
 use std::fs::File;
 use std::io;
@@ -22,6 +23,15 @@ pub mod base;
 pub mod client;
 pub mod fuse_adapter;
 pub mod storage;
+
+/// Runs `future` to completion, on a runtime that lasts as long as it does
+fn block_on<F: Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
 
 pub fn fuse_allow_other_enabled() -> io::Result<bool> {
     let file = File::open("/etc/fuse.conf")?;
@@ -207,7 +217,7 @@ fn main() -> Result<(), ErrorCode> {
 
     if fsck {
         let client = NodeClient::new(server_ip_port);
-        match client.fsck() {
+        match block_on(client.fsck()) {
             Ok(_) => println!("Filesystem is ok"),
             Err(e) => {
                 match e {
@@ -219,7 +229,7 @@ fn main() -> Result<(), ErrorCode> {
         }
     } else if get_leader {
         let client = NodeClient::new(server_ip_port);
-        client.filesystem_ready()?;
+        block_on(client.filesystem_ready())?;
         println!("Filesystem ready");
     } else if mount_point.is_empty() {
         println!("Starting with peers: {peers:?}");
@@ -249,7 +259,7 @@ fn main() -> Result<(), ErrorCode> {
         } else {
             SessionACL::Owner
         };
-        fuser::mount(fs, &mount_point, &config).unwrap();
+        fuser::mount(AsyncAdapter::with_own_runtime(fs), &mount_point, &config).unwrap();
     }
 
     Ok(())
