@@ -13,11 +13,11 @@ exclude = ["*.sh", "cloud_benchmark/"]
 futures = "0.3"
 futures-util = "0.3"
 tokio-util = { version = "0.7", features = ['codec'] }
-tokio = { version = "1.53", features = ['io-util', 'time', 'rt-multi-thread', 'net'] }
+tokio = { version = "1.54", features = ['io-util', 'time', 'rt-multi-thread', 'net'] }
 clap = { version = "4.6", features = ["cargo"] }
 log = "0.4"
 env_logger = "0.11"
-fuser = "0.18"
+fuser = { version = "0.22", features = ["tokio"] }
 zerialize = "0.0.1"
 redb = "5.0"
 redb-derive = "0.2"

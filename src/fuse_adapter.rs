@@ -1,9 +1,13 @@
-use std::ffi::OsStr;
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
 
 use log::debug;
 use log::error;
@@ -13,15 +17,14 @@ use crate::ErrorCode;
 use crate::base::check_access;
 use crate::base::{FileKind, Timestamp, UserContext};
 use crate::client::NodeClient;
-use fuser::{
-    BsdFileFlags, Errno, FileHandle, Filesystem, FopenFlags, Generation, INodeNo, KernelConfig,
-    LockOwner, OpenFlags, RenameFlags, ReplyAttr, ReplyBmap, ReplyCreate, ReplyData,
-    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyLock, ReplyOpen, ReplyStatfs, ReplyWrite,
-    ReplyXattr, Request, TimeOrNow, WriteFlags,
+use fuser::asynchronous::{
+    AsyncFilesystem, AttrResponse, DirEntList, DirEntListBuilder, EntryResponse, OpenResponse,
+    ReadResponse, RequestContext, Result, SetAttr, StatfsResponse, WriteData,
 };
-use std::collections::HashMap;
-use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use fuser::{
+    AccessFlags, Errno, FileAttr, FileHandle, FileType, FopenFlags, Generation, INodeNo, LockOwner,
+    Mode, OpenFlags, Owner, RenameFlags, SecurityContext, TimeOrNow, WriteFlags, XattrFlags,
+};
 
 const FMODE_EXEC: i32 = 0x20;
 
@@ -47,7 +50,7 @@ impl FleetFUSE {
         }
     }
 
-    fn allocate_file_handle(&self, read: bool, write: bool) -> u64 {
+    fn allocate_file_handle(&self, read: bool, write: bool) -> FileHandle {
         let handle = self.next_file_handle.fetch_add(1, Ordering::SeqCst);
         let mut handles = self
             .file_handles
@@ -55,23 +58,23 @@ impl FleetFUSE {
             .expect("file_handles lock is poisoned");
         handles.insert(handle, FileHandleAttributes { read, write });
 
-        handle
+        FileHandle(handle)
     }
 
-    fn deallocate_file_handle(&self, handle: u64) {
+    fn deallocate_file_handle(&self, handle: FileHandle) {
         let mut handles = self
             .file_handles
             .lock()
             .expect("file_handles lock is poisoned");
-        handles.remove(&handle);
+        handles.remove(&handle.0);
     }
 
-    fn check_read(&self, handle: u64) -> bool {
+    fn check_read(&self, handle: FileHandle) -> bool {
         let handles = self
             .file_handles
             .lock()
             .expect("file_handles lock is poisoned");
-        if let Some(value) = handles.get(&handle).map(|x| x.read) {
+        if let Some(value) = handles.get(&handle.0).map(|x| x.read) {
             value
         } else {
             error!("Undefined file handle: {}", handle);
@@ -79,463 +82,393 @@ impl FleetFUSE {
         }
     }
 
-    fn check_write(&self, handle: u64) -> bool {
+    fn check_write(&self, handle: FileHandle) -> bool {
         let handles = self
             .file_handles
             .lock()
             .expect("file_handles lock is poisoned");
-        if let Some(value) = handles.get(&handle).map(|x| x.write) {
+        if let Some(value) = handles.get(&handle.0).map(|x| x.write) {
             value
         } else {
             error!("Undefined file handle: {}", handle);
             false
         }
     }
-}
 
-fn into_fuse_error(error: ErrorCode) -> Errno {
-    match error {
-        ErrorCode::DoesNotExist => Errno::ENOENT,
-        ErrorCode::InodeDoesNotExist => Errno::EBADF,
-        ErrorCode::Uncategorized => Errno::EIO,
-        ErrorCode::Corrupted => Errno::EIO,
-        ErrorCode::RaftFailure => Errno::EIO,
-        ErrorCode::BadResponse => Errno::EIO,
-        ErrorCode::BadRequest => Errno::EIO,
-        ErrorCode::FileTooLarge => Errno::EFBIG,
-        ErrorCode::AccessDenied => Errno::EACCES,
-        ErrorCode::OperationNotPermitted => Errno::EPERM,
-        ErrorCode::NameTooLong => Errno::ENAMETOOLONG,
-        ErrorCode::NotEmpty => Errno::ENOTEMPTY,
-        ErrorCode::MissingXattrKey => Errno::NO_XATTR,
-        ErrorCode::AlreadyExists => Errno::EEXIST,
-        ErrorCode::InvalidXattrNamespace => Errno::ENOTSUP,
-    }
-}
-
-// t_mode type is u16 on MacOS, but u32 on Linux
-#[allow(clippy::unnecessary_cast)]
-fn as_file_kind(mut mode: u32) -> FileKind {
-    mode &= libc::S_IFMT as u32;
-
-    if mode == libc::S_IFREG as u32 {
-        FileKind::File
-    } else if mode == libc::S_IFLNK as u32 {
-        FileKind::Symlink
-    } else if mode == libc::S_IFDIR as u32 {
-        FileKind::Directory
-    } else {
-        unimplemented!("{}", mode);
-    }
-}
-
-impl Filesystem for FleetFUSE {
-    fn init(&mut self, _req: &Request, _config: &mut KernelConfig) -> std::io::Result<()> {
-        Ok(())
-    }
-
-    fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let name = if let Some(value) = name.to_str() {
-            value
+    fn fopen_flags(&self) -> FopenFlags {
+        if self.direct_io {
+            FopenFlags::FOPEN_DIRECT_IO
         } else {
-            error!("Path component is not UTF-8");
-            reply.error(Errno::EINVAL);
-            return;
-        };
-        // TODO: avoid this double lookup
-        match self
-            .client
-            .lookup(parent.0, name, UserContext::new(req.uid(), req.gid()))
-        {
-            Ok(inode) => match self.client.getattr(inode) {
-                Ok(attr) => reply.entry(&Duration::new(0, 0), &attr, Generation(0)),
-                Err(error_code) => reply.error(into_fuse_error(error_code)),
-            },
-            Err(error_code) => reply.error(into_fuse_error(error_code)),
+            FopenFlags::empty()
         }
     }
 
-    fn forget(&self, _req: &Request, _ino: INodeNo, _nlookup: u64) {}
-
-    fn getattr(&self, _req: &Request, inode: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        debug!("getattr() called with {:?}", inode);
-        match self.client.getattr(inode.0) {
-            Ok(attr) => reply.attr(&Duration::new(0, 0), &attr),
-            Err(error_code) => reply.error(into_fuse_error(error_code)),
-        }
-    }
-
-    fn setattr(
+    /// Checks that the caller may access `inode` as `access_mask` asks, and opens it if so
+    async fn open_checked(
         &self,
-        req: &Request,
+        context: &RequestContext,
         inode: INodeNo,
-        mode: Option<u32>,
-        uid: Option<u32>,
-        gid: Option<u32>,
-        size: Option<u64>,
-        atime: Option<TimeOrNow>,
-        mtime: Option<TimeOrNow>,
-        _ctime: Option<SystemTime>,
-        fh: Option<FileHandle>,
-        _crtime: Option<SystemTime>,
-        _chgtime: Option<SystemTime>,
-        _bkuptime: Option<SystemTime>,
-        _flags: Option<BsdFileFlags>,
-        reply: ReplyAttr,
-    ) {
-        if let Some(mode) = mode {
+        access_mask: i32,
+        read: bool,
+        write: bool,
+    ) -> Result<OpenResponse> {
+        let user = caller(context)?;
+        let attr = context
+            .interruptible(self.client.getattr(inode.0))
+            .await??;
+        if check_access(
+            attr.uid,
+            attr.gid,
+            attr.perm,
+            user.uid(),
+            user.gid(),
+            access_mask,
+        ) {
+            Ok(OpenResponse::new(
+                self.allocate_file_handle(read, write),
+                self.fopen_flags(),
+            ))
+        } else {
+            Err(Errno::EACCES)
+        }
+    }
+}
+
+impl From<ErrorCode> for Errno {
+    fn from(error: ErrorCode) -> Errno {
+        match error {
+            ErrorCode::DoesNotExist => Errno::ENOENT,
+            ErrorCode::InodeDoesNotExist => Errno::EBADF,
+            ErrorCode::Uncategorized => Errno::EIO,
+            ErrorCode::Corrupted => Errno::EIO,
+            ErrorCode::RaftFailure => Errno::EIO,
+            ErrorCode::BadResponse => Errno::EIO,
+            ErrorCode::BadRequest => Errno::EIO,
+            ErrorCode::FileTooLarge => Errno::EFBIG,
+            ErrorCode::AccessDenied => Errno::EACCES,
+            ErrorCode::OperationNotPermitted => Errno::EPERM,
+            ErrorCode::NameTooLong => Errno::ENAMETOOLONG,
+            ErrorCode::NotEmpty => Errno::ENOTEMPTY,
+            ErrorCode::MissingXattrKey => Errno::NO_XATTR,
+            ErrorCode::AlreadyExists => Errno::EEXIST,
+            ErrorCode::InvalidXattrNamespace => Errno::ENOTSUP,
+        }
+    }
+}
+
+/// The user making a request. The kernel always sends the caller's ids, since this
+/// filesystem does not ask for idmapped mounts (`InitFlags::FUSE_ALLOW_IDMAP`)
+fn caller(context: &RequestContext) -> Result<UserContext> {
+    match (context.uid(), context.gid()) {
+        (Some(uid), Some(gid)) => Ok(UserContext::new(uid, gid)),
+        _ => {
+            error!("Request has no caller ids");
+            Err(Errno::EPERM)
+        }
+    }
+}
+
+/// `name` as UTF-8. `what` names what it is, for the error logged if it is not
+fn as_utf8<'a>(name: &'a OsStr, what: &str) -> Result<&'a str> {
+    name.to_str().ok_or_else(|| {
+        error!("{what} is not UTF-8");
+        Errno::EINVAL
+    })
+}
+
+fn as_file_kind(kind: FileType) -> Option<FileKind> {
+    match kind {
+        FileType::RegularFile => Some(FileKind::File),
+        FileType::Symlink => Some(FileKind::Symlink),
+        FileType::Directory => Some(FileKind::Directory),
+        _ => None,
+    }
+}
+
+fn as_timestamp(time: TimeOrNow) -> Timestamp {
+    match time {
+        TimeOrNow::SpecificTime(x) => {
+            let (seconds, nanos) = match x.duration_since(UNIX_EPOCH) {
+                Ok(x) => (x.as_secs() as i64, x.subsec_nanos() as i32),
+                // We get an error if the timestamp if before the epoch
+                Err(error) => (
+                    -(error.duration().as_secs() as i64),
+                    error.duration().subsec_nanos() as i32,
+                ),
+            };
+            Timestamp::new(seconds, nanos)
+        }
+        TimeOrNow::Now => Timestamp::new(0, libc::UTIME_NOW as i32),
+    }
+}
+
+fn entry(attr: FileAttr) -> EntryResponse {
+    EntryResponse::new(Duration::ZERO, Duration::ZERO, attr, Generation(0))
+}
+
+fn attr(attr: FileAttr) -> AttrResponse {
+    AttrResponse::new(Duration::ZERO, attr)
+}
+
+// Requests that only read are run within RequestContext::interruptible(), so that a process
+// waiting on a server that does not answer can be interrupted. Requests that change the
+// filesystem are not, since the server may still complete one after the process was told
+// that it failed with EINTR.
+impl AsyncFilesystem for FleetFUSE {
+    async fn lookup(
+        &self,
+        context: &RequestContext,
+        parent: INodeNo,
+        name: &OsStr,
+    ) -> Result<EntryResponse> {
+        let name = as_utf8(name, "Path component")?;
+        let user = caller(context)?;
+        // TODO: avoid this double lookup
+        let attr = context
+            .interruptible(async {
+                let inode = self.client.lookup(parent.0, name, user).await?;
+                self.client.getattr(inode).await
+            })
+            .await??;
+        Ok(entry(attr))
+    }
+
+    async fn getattr(
+        &self,
+        context: &RequestContext,
+        inode: INodeNo,
+        _file_handle: Option<FileHandle>,
+    ) -> Result<AttrResponse> {
+        debug!("getattr() called with {:?}", inode);
+        let file_attr = context
+            .interruptible(self.client.getattr(inode.0))
+            .await??;
+        Ok(attr(file_attr))
+    }
+
+    async fn setattr(
+        &self,
+        context: &RequestContext,
+        inode: INodeNo,
+        changes: SetAttr,
+        file_handle: Option<FileHandle>,
+        _kill_suid_gid: bool,
+    ) -> Result<AttrResponse> {
+        let user = caller(context)?;
+        if let Some(mode) = changes.mode {
             debug!("chmod() called with {:?}, {:o}", inode, mode);
-            if let Err(error_code) =
-                self.client
-                    .chmod(inode.0, mode, UserContext::new(req.uid(), req.gid()))
-            {
-                reply.error(into_fuse_error(error_code));
-                return;
-            }
+            self.client
+                .chmod(inode.0, u32::from(mode.bits()), user)
+                .await?;
         }
 
-        if uid.is_some() || gid.is_some() {
-            debug!("chown() called with {:?} {:?} {:?}", inode, uid, gid);
-            if let Some(gid) = gid {
+        if changes.uid.is_some() || changes.gid.is_some() {
+            debug!(
+                "chown() called with {:?} {:?} {:?}",
+                inode, changes.uid, changes.gid
+            );
+            if let Some(gid) = changes.gid {
                 // Non-root users can only change gid to a group they're in
-                if req.uid() != 0 && !get_groups(req.pid()).contains(&gid) {
-                    reply.error(Errno::EPERM);
-                    return;
+                if user.uid() != 0 && !get_groups(context.pid()).contains(&gid) {
+                    return Err(Errno::EPERM);
                 }
             }
-            if let Err(error_code) =
-                self.client
-                    .chown(inode.0, uid, gid, UserContext::new(req.uid(), req.gid()))
-            {
-                reply.error(into_fuse_error(error_code));
-                return;
-            }
+            self.client
+                .chown(inode.0, changes.uid, changes.gid, user)
+                .await?;
         }
 
-        if let Some(size) = size {
+        if let Some(size) = changes.size {
             debug!("truncate() called with {:?}", inode);
-            if let Some(handle) = fh {
+            if let Some(handle) = file_handle {
                 // If the file handle is available, check access locally.
                 // This is important as it preserves the semantic that a file handle opened
                 // with W_OK will never fail to truncate, even if the file has been subsequently
                 // chmod'ed
-                if self.check_write(handle.0) {
-                    if let Err(error_code) =
-                        self.client.truncate(inode.0, size, UserContext::new(0, 0))
-                    {
-                        reply.error(into_fuse_error(error_code));
-                        return;
-                    }
+                if self.check_write(handle) {
+                    self.client
+                        .truncate(inode.0, size, UserContext::new(0, 0))
+                        .await?;
                 } else {
-                    reply.error(Errno::EACCES);
-                    return;
+                    return Err(Errno::EACCES);
                 }
-            } else if let Err(error_code) =
-                self.client
-                    .truncate(inode.0, size, UserContext::new(req.uid(), req.gid()))
-            {
-                reply.error(into_fuse_error(error_code));
-                return;
+            } else {
+                self.client.truncate(inode.0, size, user).await?;
             }
         }
 
-        if atime.is_some() || mtime.is_some() {
+        if changes.atime.is_some() || changes.mtime.is_some() {
             debug!(
                 "utimens() called with {:?}, {:?}, {:?}",
-                inode, atime, mtime
+                inode, changes.atime, changes.mtime
             );
-            let atimestamp = atime.map(|time_or_now| match time_or_now {
-                TimeOrNow::SpecificTime(x) => {
-                    let (seconds, nanos) = match x.duration_since(UNIX_EPOCH) {
-                        Ok(x) => (x.as_secs() as i64, x.subsec_nanos() as i32),
-                        // We get an error if the timestamp if before the epoch
-                        Err(error) => (
-                            -(error.duration().as_secs() as i64),
-                            error.duration().subsec_nanos() as i32,
-                        ),
-                    };
-                    Timestamp::new(seconds, nanos)
-                }
-                TimeOrNow::Now => Timestamp::new(0, libc::UTIME_NOW as i32),
-            });
-            let mtimestamp = mtime.map(|time_or_now| match time_or_now {
-                TimeOrNow::SpecificTime(x) => {
-                    let (seconds, nanos) = match x.duration_since(UNIX_EPOCH) {
-                        Ok(x) => (x.as_secs() as i64, x.subsec_nanos() as i32),
-                        // We get an error if the timestamp if before the epoch
-                        Err(error) => (
-                            -(error.duration().as_secs() as i64),
-                            error.duration().subsec_nanos() as i32,
-                        ),
-                    };
-                    Timestamp::new(seconds, nanos)
-                }
-                TimeOrNow::Now => Timestamp::new(0, libc::UTIME_NOW as i32),
-            });
-            if let Err(error_code) = self.client.utimens(
-                inode.0,
-                atimestamp,
-                mtimestamp,
-                UserContext::new(req.uid(), req.gid()),
-            ) {
-                reply.error(into_fuse_error(error_code));
-                return;
-            }
+            self.client
+                .utimens(
+                    inode.0,
+                    changes.atime.map(as_timestamp),
+                    changes.mtime.map(as_timestamp),
+                    user,
+                )
+                .await?;
         }
 
-        match self.client.getattr(inode.0) {
-            Ok(attr) => reply.attr(&Duration::new(0, 0), &attr),
-            Err(error_code) => reply.error(into_fuse_error(error_code)),
-        }
+        Ok(attr(self.client.getattr(inode.0).await?))
     }
 
-    fn readlink(&self, _req: &Request, inode: INodeNo, reply: ReplyData) {
+    async fn readlink(&self, context: &RequestContext, inode: INodeNo) -> Result<PathBuf> {
         debug!("readlink() called on {:?}", inode);
-        match self.client.readlink(inode.0) {
-            Ok(data) => reply.data(&data),
-            Err(error_code) => reply.error(into_fuse_error(error_code)),
-        }
+        let data = context
+            .interruptible(self.client.readlink(inode.0))
+            .await??;
+        Ok(PathBuf::from(OsString::from_vec(data)))
     }
 
-    // t_mode type is u16 on MacOS, but u32 on Linux
-    #[allow(clippy::unnecessary_cast)]
-    fn mknod(
+    async fn mknod(
         &self,
-        req: &Request,
+        _context: &RequestContext,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        _umask: u32,
+        kind: FileType,
+        mode: Mode,
+        _umask: Mode,
         _rdev: u32,
-        reply: ReplyEntry,
-    ) {
-        let name = if let Some(value) = name.to_str() {
-            value
-        } else {
-            error!("Path component is not UTF-8");
-            reply.error(Errno::EINVAL);
-            return;
-        };
-        let file_type = mode & libc::S_IFMT as u32;
-
-        if file_type != libc::S_IFREG as u32
-            && file_type != libc::S_IFLNK as u32
-            && file_type != libc::S_IFDIR as u32
-        {
+        owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
+    ) -> Result<EntryResponse> {
+        let name = as_utf8(name, "Path component")?;
+        let Some(file_kind) = as_file_kind(kind) else {
             // TODO
             warn!(
-                "mknod() implementation is incomplete. Only supports regular files, symlinks, and directories. Got {:o}",
-                mode
+                "mknod() implementation is incomplete. Only supports regular files, symlinks, and directories. Got {:?}",
+                kind
             );
-            reply.error(Errno::ENOSYS);
-        } else {
-            match self.client.create(
-                parent.0,
-                name,
-                req.uid(),
-                req.gid(),
-                mode as u16,
-                as_file_kind(mode),
-            ) {
-                Ok(attr) => reply.entry(&Duration::new(0, 0), &attr, Generation(0)),
-                Err(error_code) => reply.error(into_fuse_error(error_code)),
-            }
-        }
-    }
-
-    fn mkdir(
-        &self,
-        req: &Request,
-        parent: INodeNo,
-        name: &OsStr,
-        mode: u32,
-        _umask: u32,
-        reply: ReplyEntry,
-    ) {
-        debug!("mkdir() called with {:?} {:?} {:o}", parent, name, mode);
-        let name = if let Some(value) = name.to_str() {
-            value
-        } else {
-            error!("Path component is not UTF-8");
-            reply.error(Errno::EINVAL);
-            return;
+            return Err(Errno::ENOSYS);
         };
-        match self
+        let attr = self
             .client
-            .mkdir(parent.0, name, req.uid(), req.gid(), mode as u16)
-        {
-            Ok(attr) => reply.entry(&Duration::new(0, 0), &attr, Generation(0)),
-            Err(error_code) => reply.error(into_fuse_error(error_code)),
-        }
+            .create(parent.0, name, owner.uid, owner.gid, mode.bits(), file_kind)
+            .await?;
+        Ok(entry(attr))
     }
 
-    fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        debug!("unlink() called with {:?} {:?}", parent, name);
-        let name = if let Some(value) = name.to_str() {
-            value
-        } else {
-            error!("Path component is not UTF-8");
-            reply.error(Errno::EINVAL);
-            return;
-        };
-        if let Err(error_code) =
-            self.client
-                .unlink(parent.0, name, UserContext::new(req.uid(), req.gid()))
-        {
-            reply.error(into_fuse_error(error_code));
-        } else {
-            reply.ok();
-        }
-    }
-
-    fn rmdir(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        debug!("rmdir() called with {:?} {:?}", parent, name);
-        let name = if let Some(value) = name.to_str() {
-            value
-        } else {
-            error!("Path component is not UTF-8");
-            reply.error(Errno::EINVAL);
-            return;
-        };
-        if let Err(error_code) =
-            self.client
-                .rmdir(parent.0, name, UserContext::new(req.uid(), req.gid()))
-        {
-            reply.error(into_fuse_error(error_code));
-        } else {
-            reply.ok();
-        }
-    }
-
-    fn symlink(
+    async fn mkdir(
         &self,
-        req: &Request,
+        _context: &RequestContext,
         parent: INodeNo,
         name: &OsStr,
-        link: &Path,
-        reply: ReplyEntry,
-    ) {
-        debug!("symlink() called with {:?} {:?} {:?}", parent, name, link);
-        let name = if let Some(value) = name.to_str() {
-            value
-        } else {
-            error!("Path component is not UTF-8");
-            reply.error(Errno::EINVAL);
-            return;
-        };
-        let link = if let Some(value) = link.to_str() {
-            value
-        } else {
-            error!("Link is not UTF-8");
-            reply.error(Errno::EINVAL);
-            return;
-        };
-
-        match self.client.create(
-            parent.0,
-            name,
-            req.uid(),
-            req.gid(),
-            0o755,
-            FileKind::Symlink,
-        ) {
-            Ok(attrs) => {
-                if let Err(error_code) =
-                    self.client
-                        .truncate(attrs.ino.0, 0, UserContext::new(req.uid(), req.gid()))
-                {
-                    reply.error(into_fuse_error(error_code));
-                    return;
-                }
-                if let Err(error_code) =
-                    self.client
-                        .write(attrs.ino.0, &Vec::from(link.to_string()), 0)
-                {
-                    reply.error(into_fuse_error(error_code));
-                    return;
-                }
-
-                reply.entry(&Duration::new(0, 0), &attrs, Generation(0));
-            }
-            Err(error_code) => reply.error(into_fuse_error(error_code)),
-        }
+        mode: Mode,
+        _umask: Mode,
+        owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
+    ) -> Result<EntryResponse> {
+        debug!("mkdir() called with {:?} {:?} {:o}", parent, name, mode);
+        let name = as_utf8(name, "Path component")?;
+        let attr = self
+            .client
+            .mkdir(parent.0, name, owner.uid, owner.gid, mode.bits())
+            .await?;
+        Ok(entry(attr))
     }
 
-    fn rename(
+    async fn symlink(
         &self,
-        req: &Request,
+        _context: &RequestContext,
+        parent: INodeNo,
+        link_name: &OsStr,
+        target: &Path,
+        owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
+    ) -> Result<EntryResponse> {
+        debug!(
+            "symlink() called with {:?} {:?} {:?}",
+            parent, link_name, target
+        );
+        let link_name = as_utf8(link_name, "Path component")?;
+        let target = as_utf8(target.as_os_str(), "Link")?;
+
+        let attrs = self
+            .client
+            .create(
+                parent.0,
+                link_name,
+                owner.uid,
+                owner.gid,
+                0o755,
+                FileKind::Symlink,
+            )
+            .await?;
+        self.client
+            .truncate(attrs.ino.0, 0, UserContext::new(owner.uid, owner.gid))
+            .await?;
+        self.client.write(attrs.ino.0, target.as_bytes(), 0).await?;
+
+        Ok(entry(attrs))
+    }
+
+    async fn unlink(&self, context: &RequestContext, parent: INodeNo, name: &OsStr) -> Result<()> {
+        debug!("unlink() called with {:?} {:?}", parent, name);
+        let name = as_utf8(name, "Path component")?;
+        self.client.unlink(parent.0, name, caller(context)?).await?;
+        Ok(())
+    }
+
+    async fn rmdir(&self, context: &RequestContext, parent: INodeNo, name: &OsStr) -> Result<()> {
+        debug!("rmdir() called with {:?} {:?}", parent, name);
+        let name = as_utf8(name, "Path component")?;
+        self.client.rmdir(parent.0, name, caller(context)?).await?;
+        Ok(())
+    }
+
+    async fn rename(
+        &self,
+        context: &RequestContext,
         parent: INodeNo,
         name: &OsStr,
         new_parent: INodeNo,
         new_name: &OsStr,
         _flags: RenameFlags,
-        reply: ReplyEmpty,
-    ) {
-        let name = if let Some(value) = name.to_str() {
-            value
-        } else {
-            error!("Path component is not UTF-8");
-            reply.error(Errno::EINVAL);
-            return;
-        };
-        let new_name = if let Some(value) = new_name.to_str() {
-            value
-        } else {
-            error!("Path component is not UTF-8");
-            reply.error(Errno::EINVAL);
-            return;
-        };
-        if let Err(error_code) = self.client.rename(
-            parent.0,
-            name,
-            new_parent.0,
-            new_name,
-            UserContext::new(req.uid(), req.gid()),
-        ) {
-            reply.error(into_fuse_error(error_code));
-        } else {
-            reply.ok();
-        }
+        _owner: Option<Owner>,
+    ) -> Result<()> {
+        let name = as_utf8(name, "Path component")?;
+        let new_name = as_utf8(new_name, "Path component")?;
+        self.client
+            .rename(parent.0, name, new_parent.0, new_name, caller(context)?)
+            .await?;
+        Ok(())
     }
 
-    fn link(
+    async fn link(
         &self,
-        req: &Request,
+        context: &RequestContext,
         inode: INodeNo,
         new_parent: INodeNo,
         new_name: &OsStr,
-        reply: ReplyEntry,
-    ) {
+    ) -> Result<EntryResponse> {
         debug!(
             "link() called for {}, {}, {:?}",
             inode, new_parent, new_name
         );
-        let new_name = if let Some(value) = new_name.to_str() {
-            value
-        } else {
-            error!("Path component is not UTF-8");
-            reply.error(Errno::EINVAL);
-            return;
-        };
-        match self.client.hardlink(
-            inode.0,
-            new_parent.0,
-            new_name,
-            UserContext::new(req.uid(), req.gid()),
-        ) {
-            Ok(attr) => reply.entry(&Duration::new(0, 0), &attr, Generation(0)),
-            Err(error_code) => reply.error(into_fuse_error(error_code)),
-        }
+        let new_name = as_utf8(new_name, "Path component")?;
+        let attr = self
+            .client
+            .hardlink(inode.0, new_parent.0, new_name, caller(context)?)
+            .await?;
+        Ok(entry(attr))
     }
 
-    fn open(&self, req: &Request, inode: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+    async fn open(
+        &self,
+        context: &RequestContext,
+        inode: INodeNo,
+        flags: OpenFlags,
+        _kill_suid_gid: bool,
+    ) -> Result<OpenResponse> {
         debug!("open() called for {:?}", inode);
         let (access_mask, read, write) = match flags.acc_mode() {
             fuser::OpenAccMode::O_RDONLY => {
                 // Behavior is undefined, but most filesystems return EACCES
                 if flags.0 & libc::O_TRUNC != 0 {
-                    reply.error(Errno::EACCES);
-                    return;
+                    return Err(Errno::EACCES);
                 }
                 if flags.0 & FMODE_EXEC != 0 {
                     // Open is from internal exec syscall
@@ -548,128 +481,97 @@ impl Filesystem for FleetFUSE {
             fuser::OpenAccMode::O_RDWR => (libc::R_OK | libc::W_OK, true, true),
         };
 
-        match self.client.getattr(inode.0) {
-            Ok(attr) => {
-                if check_access(
-                    attr.uid,
-                    attr.gid,
-                    attr.perm,
-                    req.uid(),
-                    req.gid(),
-                    access_mask,
-                ) {
-                    let flags = if self.direct_io {
-                        FopenFlags::FOPEN_DIRECT_IO
-                    } else {
-                        FopenFlags::empty()
-                    };
-                    reply.opened(FileHandle(self.allocate_file_handle(read, write)), flags);
-                } else {
-                    reply.error(Errno::EACCES);
-                }
-            }
-            Err(error_code) => reply.error(into_fuse_error(error_code)),
-        }
+        self.open_checked(context, inode, access_mask, read, write)
+            .await
     }
 
-    fn read(
+    async fn release(
         &self,
-        _req: &Request,
         inode: INodeNo,
-        fh: FileHandle,
+        file_handle: FileHandle,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        _flush: bool,
+    ) -> Result<()> {
+        debug!("release() called on {:?} {}", inode, file_handle);
+        self.deallocate_file_handle(file_handle);
+        Ok(())
+    }
+
+    async fn read(
+        &self,
+        context: &RequestContext,
+        inode: INodeNo,
+        file_handle: FileHandle,
         offset: u64,
         size: u32,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
-        reply: ReplyData,
-    ) {
+    ) -> Result<ReadResponse> {
         debug!("read() called on {:?}", inode);
-        if !self.check_read(fh.0) {
-            reply.error(Errno::EACCES);
-            return;
+        if !self.check_read(file_handle) {
+            return Err(Errno::EACCES);
         }
 
-        self.client
-            .read(inode.0, offset, size, move |result| match result {
-                Ok(data) => reply.data(data),
-                Err(error_code) => reply.error(into_fuse_error(error_code)),
-            });
+        let data = context
+            .interruptible(self.client.read(inode.0, offset, size))
+            .await??;
+        Ok(ReadResponse::new(data))
     }
 
-    fn write(
+    async fn write(
         &self,
-        _req: &Request,
+        _context: &RequestContext,
         inode: INodeNo,
-        fh: FileHandle,
+        file_handle: FileHandle,
         offset: u64,
-        data: &[u8],
+        data: WriteData,
         _write_flags: WriteFlags,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
-        reply: ReplyWrite,
-    ) {
+    ) -> Result<u32> {
         debug!("write() called with {:?}", inode);
-        if !self.check_write(fh.0) {
-            reply.error(Errno::EACCES);
-            return;
+        if !self.check_write(file_handle) {
+            return Err(Errno::EACCES);
         }
-        match self.client.write(inode.0, data, offset) {
-            Ok(written) => reply.written(written),
-            Err(error_code) => reply.error(into_fuse_error(error_code)),
-        }
+        Ok(self.client.write(inode.0, &data, offset).await?)
     }
 
-    fn flush(
+    async fn flush(
         &self,
-        _req: &Request,
+        _context: &RequestContext,
         inode: INodeNo,
-        _fh: FileHandle,
+        _file_handle: FileHandle,
         _lock_owner: LockOwner,
-        reply: ReplyEmpty,
-    ) {
+    ) -> Result<()> {
         debug!("flush() called on {:?}", inode);
-        reply.error(Errno::ENOSYS);
+        Err(Errno::ENOSYS)
     }
 
-    fn release(
+    async fn fsync(
         &self,
-        _req: &Request,
+        _context: &RequestContext,
         inode: INodeNo,
-        fh: FileHandle,
-        _flags: OpenFlags,
-        _lock_owner: Option<LockOwner>,
-        _flush: bool,
-        reply: ReplyEmpty,
-    ) {
-        debug!("release() called on {:?} {}", inode, fh);
-        self.deallocate_file_handle(fh.0);
-        reply.ok();
-    }
-
-    fn fsync(
-        &self,
-        _req: &Request,
-        inode: INodeNo,
-        _fh: FileHandle,
+        _file_handle: FileHandle,
         _datasync: bool,
-        reply: ReplyEmpty,
-    ) {
+    ) -> Result<()> {
         debug!("fsync() called with {:?}", inode);
-        if let Err(error_code) = self.client.fsync(inode.0) {
-            reply.error(into_fuse_error(error_code));
-        } else {
-            reply.ok();
-        }
+        self.client.fsync(inode.0).await?;
+        Ok(())
     }
 
-    fn opendir(&self, req: &Request, inode: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+    async fn opendir(
+        &self,
+        context: &RequestContext,
+        inode: INodeNo,
+        flags: OpenFlags,
+    ) -> Result<OpenResponse> {
         debug!("opendir() called on {:?}", inode);
         let (access_mask, read, write) = match flags.acc_mode() {
             fuser::OpenAccMode::O_RDONLY => {
                 // Behavior is undefined, but most filesystems return EACCES
                 if flags.0 & libc::O_TRUNC != 0 {
-                    reply.error(Errno::EACCES);
-                    return;
+                    return Err(Errno::EACCES);
                 }
                 (libc::R_OK, true, false)
             }
@@ -677,306 +579,185 @@ impl Filesystem for FleetFUSE {
             fuser::OpenAccMode::O_RDWR => (libc::R_OK | libc::W_OK, true, true),
         };
 
-        match self.client.getattr(inode.0) {
-            Ok(attr) => {
-                if check_access(
-                    attr.uid,
-                    attr.gid,
-                    attr.perm,
-                    req.uid(),
-                    req.gid(),
-                    access_mask,
-                ) {
-                    let flags = if self.direct_io {
-                        FopenFlags::FOPEN_DIRECT_IO
-                    } else {
-                        FopenFlags::empty()
-                    };
-                    reply.opened(FileHandle(self.allocate_file_handle(read, write)), flags);
-                } else {
-                    reply.error(Errno::EACCES);
-                }
-            }
-            Err(error_code) => reply.error(into_fuse_error(error_code)),
-        }
+        self.open_checked(context, inode, access_mask, read, write)
+            .await
     }
 
     // TODO: send offset to server and do pagination
-    fn readdir(
+    async fn readdir(
         &self,
-        _req: &Request,
+        context: &RequestContext,
         inode: INodeNo,
-        _fh: FileHandle,
+        _file_handle: FileHandle,
         offset: u64,
-        mut reply: ReplyDirectory,
-    ) {
+        mut builder: DirEntListBuilder,
+    ) -> Result<DirEntList> {
         debug!("readdir() called with {:?}", inode);
-        match self.client.readdir(inode.0) {
-            Ok(entries) => {
-                for (index, entry) in entries.iter().skip(offset as usize).enumerate() {
-                    let (inode, name, file_type) = entry;
-
-                    let buffer_full: bool =
-                        reply.add(INodeNo(*inode), offset + index as u64 + 1, *file_type, name);
-
-                    if buffer_full {
-                        break;
-                    }
-                }
-
-                reply.ok();
+        let entries = context
+            .interruptible(self.client.readdir(inode.0))
+            .await??;
+        for (index, (inode, name, file_type)) in entries.iter().enumerate().skip(offset as usize) {
+            // The offset of an entry is that of the entry after it, where a later call resumes
+            if builder
+                .add(index as u64 + 1, name, INodeNo(*inode), *file_type)
+                .is_err()
+            {
+                break;
             }
-            Err(error_code) => reply.error(into_fuse_error(error_code)),
         }
+
+        Ok(builder.build())
     }
 
-    fn releasedir(
+    async fn releasedir(
         &self,
-        _req: &Request,
         inode: INodeNo,
-        fh: FileHandle,
+        file_handle: FileHandle,
         _flags: OpenFlags,
-        reply: ReplyEmpty,
-    ) {
-        debug!("releasedir() called on {:?} {}", inode, fh);
-        self.deallocate_file_handle(fh.0);
-        reply.ok();
+    ) -> Result<()> {
+        debug!("releasedir() called on {:?} {}", inode, file_handle);
+        self.deallocate_file_handle(file_handle);
+        Ok(())
     }
 
-    fn fsyncdir(
+    async fn fsyncdir(
         &self,
-        _req: &Request,
+        _context: &RequestContext,
         inode: INodeNo,
-        _fh: FileHandle,
+        _file_handle: FileHandle,
         _datasync: bool,
-        reply: ReplyEmpty,
-    ) {
+    ) -> Result<()> {
         debug!("fsyncdir() called with {:?}", inode);
-        if let Err(error_code) = self.client.fsync(inode.0) {
-            reply.error(into_fuse_error(error_code));
-        } else {
-            reply.ok();
-        }
+        self.client.fsync(inode.0).await?;
+        Ok(())
     }
 
-    fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
+    async fn statfs(&self, context: &RequestContext, _inode: INodeNo) -> Result<StatfsResponse> {
         debug!("statfs()");
-        match self.client.statfs() {
-            Ok(info) => reply.statfs(
-                10,
-                10,
-                10,
-                1,
-                10,
-                info.block_size,
-                info.max_name_length,
-                4096,
-            ),
-            Err(error_code) => reply.error(into_fuse_error(error_code)),
-        }
+        let info = context.interruptible(self.client.statfs()).await??;
+        let mut response = StatfsResponse::default();
+        response.blocks = 10;
+        response.bfree = 10;
+        response.bavail = 10;
+        response.files = 1;
+        response.ffree = 10;
+        response.bsize = info.block_size;
+        response.namelen = info.max_name_length;
+        response.frsize = 4096;
+        Ok(response)
     }
 
-    fn setxattr(
+    async fn setxattr(
         &self,
-        req: &Request,
+        context: &RequestContext,
         inode: INodeNo,
         name: &OsStr,
         value: &[u8],
-        _flags: i32,
-        _position: u32,
-        reply: ReplyEmpty,
-    ) {
+        _flags: XattrFlags,
+        _kill_sgid: bool,
+    ) -> Result<()> {
         debug!("setxattr() called with {:?} {:?} {:?}", inode, name, value);
-        let name = if let Some(value) = name.to_str() {
-            value
-        } else {
-            error!("Key is not UTF-8");
-            reply.error(Errno::EINVAL);
-            return;
-        };
-        if let Err(error_code) =
-            self.client
-                .setxattr(inode.0, name, value, UserContext::new(req.uid(), req.gid()))
-        {
-            reply.error(into_fuse_error(error_code));
-        } else {
-            reply.ok();
-        }
+        let name = as_utf8(name, "Key")?;
+        self.client
+            .setxattr(inode.0, name, value, caller(context)?)
+            .await?;
+        Ok(())
     }
 
-    fn getxattr(&self, req: &Request, inode: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
-        debug!("getxattr() called with {:?} {:?}", inode, name);
-        let name = if let Some(value) = name.to_str() {
-            value
-        } else {
-            error!("Key is not UTF-8");
-            reply.error(Errno::EINVAL);
-            return;
-        };
-        match self
-            .client
-            .getxattr(inode.0, name, UserContext::new(req.uid(), req.gid()))
-        {
-            Ok(data) => {
-                if size == 0 {
-                    reply.size(data.len() as u32);
-                } else if data.len() <= size as usize {
-                    reply.data(&data);
-                } else {
-                    reply.error(Errno::ERANGE);
-                }
-            }
-            Err(error_code) => reply.error(into_fuse_error(error_code)),
-        }
-    }
-
-    fn listxattr(&self, _req: &Request, inode: INodeNo, size: u32, reply: ReplyXattr) {
-        debug!("listxattr() called with {:?}", inode);
-        match self.client.listxattr(inode.0).map(|xattrs| {
-            let mut bytes = vec![];
-            // Convert to concatenated null-terminated strings
-            for attr in xattrs {
-                bytes.extend(attr.as_bytes());
-                bytes.push(0);
-            }
-            bytes
-        }) {
-            Ok(data) => {
-                if size == 0 {
-                    reply.size(data.len() as u32);
-                } else if data.len() <= size as usize {
-                    reply.data(&data);
-                } else {
-                    reply.error(Errno::ERANGE);
-                }
-            }
-            Err(error_code) => reply.error(into_fuse_error(error_code)),
-        }
-    }
-
-    fn removexattr(&self, req: &Request, inode: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        debug!("removexattr() called with {:?} {:?}", inode, name);
-        let name = if let Some(value) = name.to_str() {
-            value
-        } else {
-            error!("Key is not UTF-8");
-            reply.error(Errno::EINVAL);
-            return;
-        };
-        if let Err(error_code) =
-            self.client
-                .removexattr(inode.0, name, UserContext::new(req.uid(), req.gid()))
-        {
-            reply.error(into_fuse_error(error_code));
-        } else {
-            reply.ok();
-        }
-    }
-
-    fn access(&self, req: &Request, inode: INodeNo, mask: fuser::AccessFlags, reply: ReplyEmpty) {
-        debug!("access() called with {:?} {:?}", inode, mask);
-        match self.client.getattr(inode.0) {
-            Ok(attr) => {
-                if check_access(
-                    attr.uid,
-                    attr.gid,
-                    attr.perm,
-                    req.uid(),
-                    req.gid(),
-                    mask.bits(),
-                ) {
-                    reply.ok();
-                } else {
-                    reply.error(Errno::EACCES);
-                }
-            }
-            Err(error_code) => reply.error(into_fuse_error(error_code)),
-        }
-    }
-
-    fn create(
+    async fn getxattr(
         &self,
-        req: &Request,
+        context: &RequestContext,
+        inode: INodeNo,
+        name: &OsStr,
+    ) -> Result<Vec<u8>> {
+        debug!("getxattr() called with {:?} {:?}", inode, name);
+        let name = as_utf8(name, "Key")?;
+        let user = caller(context)?;
+        Ok(context
+            .interruptible(self.client.getxattr(inode.0, name, user))
+            .await??)
+    }
+
+    async fn listxattr(&self, context: &RequestContext, inode: INodeNo) -> Result<Vec<OsString>> {
+        debug!("listxattr() called with {:?}", inode);
+        let xattrs = context
+            .interruptible(self.client.listxattr(inode.0))
+            .await??;
+        Ok(xattrs.into_iter().map(OsString::from).collect())
+    }
+
+    async fn removexattr(
+        &self,
+        context: &RequestContext,
+        inode: INodeNo,
+        name: &OsStr,
+    ) -> Result<()> {
+        debug!("removexattr() called with {:?} {:?}", inode, name);
+        let name = as_utf8(name, "Key")?;
+        self.client
+            .removexattr(inode.0, name, caller(context)?)
+            .await?;
+        Ok(())
+    }
+
+    async fn access(
+        &self,
+        context: &RequestContext,
+        inode: INodeNo,
+        mask: AccessFlags,
+    ) -> Result<()> {
+        debug!("access() called with {:?} {:?}", inode, mask);
+        let user = caller(context)?;
+        let attr = context
+            .interruptible(self.client.getattr(inode.0))
+            .await??;
+        if check_access(
+            attr.uid,
+            attr.gid,
+            attr.perm,
+            user.uid(),
+            user.gid(),
+            mask.bits(),
+        ) {
+            Ok(())
+        } else {
+            Err(Errno::EACCES)
+        }
+    }
+
+    async fn create(
+        &self,
+        _context: &RequestContext,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        _umask: u32,
-        flags: i32,
-        reply: ReplyCreate,
-    ) {
+        mode: Mode,
+        _umask: Mode,
+        flags: OpenFlags,
+        _kill_suid_gid: bool,
+        owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
+    ) -> Result<(EntryResponse, OpenResponse)> {
         debug!("create() called with {:?} {:?}", parent, name);
-        let name = if let Some(value) = name.to_str() {
-            value
-        } else {
-            error!("Path component is not UTF-8");
-            reply.error(Errno::EINVAL);
-            return;
-        };
-        let (read, write) = match OpenFlags(flags).acc_mode() {
+        let name = as_utf8(name, "Path component")?;
+        let (read, write) = match flags.acc_mode() {
             fuser::OpenAccMode::O_RDONLY => (true, false),
             fuser::OpenAccMode::O_WRONLY => (false, true),
             fuser::OpenAccMode::O_RDWR => (true, true),
         };
-        match self.client.create(
-            parent.0,
-            name,
-            req.uid(),
-            req.gid(),
-            mode as u16,
-            as_file_kind(mode),
-        ) {
-            Ok(attr) => {
-                let flags = if self.direct_io {
-                    FopenFlags::FOPEN_DIRECT_IO
-                } else {
-                    FopenFlags::empty()
-                };
-                // TODO: implement flags
-                reply.created(
-                    &Duration::new(0, 0),
-                    &attr,
-                    Generation(0),
-                    FileHandle(self.allocate_file_handle(read, write)),
-                    flags,
-                )
-            }
-            Err(error_code) => reply.error(into_fuse_error(error_code)),
-        }
-    }
-
-    fn getlk(
-        &self,
-        _req: &Request,
-        _ino: INodeNo,
-        _fh: FileHandle,
-        _lock_owner: LockOwner,
-        _start: u64,
-        _end: u64,
-        _typ: i32,
-        _pid: u32,
-        reply: ReplyLock,
-    ) {
-        reply.error(Errno::ENOSYS);
-    }
-
-    fn setlk(
-        &self,
-        _req: &Request,
-        _ino: INodeNo,
-        _fh: FileHandle,
-        _lock_owner: LockOwner,
-        _start: u64,
-        _end: u64,
-        _typ: i32,
-        _pid: u32,
-        _sleep: bool,
-        reply: ReplyEmpty,
-    ) {
-        reply.error(Errno::ENOSYS);
-    }
-
-    fn bmap(&self, _req: &Request, _ino: INodeNo, _blocksize: u32, _idx: u64, reply: ReplyBmap) {
-        reply.error(Errno::ENOSYS);
+        let attr = self
+            .client
+            .create(
+                parent.0,
+                name,
+                owner.uid,
+                owner.gid,
+                mode.bits(),
+                FileKind::File,
+            )
+            .await?;
+        // TODO: implement flags
+        let opened = OpenResponse::new(self.allocate_file_handle(read, write), self.fopen_flags());
+        Ok((entry(attr), opened))
     }
 }
 
